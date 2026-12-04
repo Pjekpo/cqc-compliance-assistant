@@ -1,0 +1,32 @@
+# Pages crawled by backend/ingest/fetch_corpus.py.
+# All content: Care Quality Commission copyright, reused under the Open Government Licence v3.0.
+seeds:
+  - https://www.cqc.org.uk/about-us/fundamental-standards
+  - https://www.cqc.org.uk/guidance-regulation/regulations-service-providers-and-managers
+  - https://www.cqc.org.uk/guidance-regulation/providers/regulations-service-providers-and-managers/introduction
+  - https://www.cqc.org.uk/guidance-regulation/providers/regulations-service-providers-and-managers/health-social-care-act/regulation-20
+  - https://www.cqc.org.uk/node/3712
+  - https://www.cqc.org.uk/node/9640
+  - https://www.cqc.org.uk/guidance-regulation/providers/enforcement/offences
+  - https://www.cqc.org.uk/guidance-regulation/assessment
+  - https://www.cqc.org.uk/guidance-regulation/providers/assessment/assessment-framework
+  - https://www.cqc.org.uk/guidance-regulation/providers/assessment/assessing-quality-and-performance
+  - https://www.cqc.org.uk/guidance-regulation/providers/assessment/evidence-categories
+
+follow_prefixes:
+  - /guidance-regulation/providers/regulations-service-providers-and-managers/
+  - /guidance-regulation/regulations-service-providers-and-managers
+  - /guidance-regulation/providers/assessment/assessment-framework
+  - /guidance-regulation/providers/assessment/single-assessment-framework/
+  - /guidance-regulation/providers/assessment/assessing-quality-and-performance
+  - /guidance-regulation/providers/assessment/evidence-categories
+  - /guidance-regulation/assessment
+  - /guidance-regulation/providers/registration/guidance
+  - /about-us/fundamental-standards
+  - /guidance-regulation/providers/enforcement/offences
+
+exclude:
+  - /related-legislation
+  - /relevant-guidance
+
+min_words: 60

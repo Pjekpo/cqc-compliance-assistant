@@ -1,0 +1,24 @@
+# Render Blueprint for the FastAPI service. Deploys only after GitHub checks (tests + eval) pass.
+services:
+  - type: web
+    name: cqc-assistant-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: frankfurt
+    healthCheckPath: /api/health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: DATABASE_URL # Supabase session pooler connection string
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS # your Vercel URL, e.g. https://cqc-assistant.vercel.app
+        sync: false
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: DAILY_BUDGET_USD
+        value: "2"
+      - key: CHAT_MODEL
+        value: gpt-4o-mini

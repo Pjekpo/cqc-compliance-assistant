@@ -1,0 +1,7 @@
+-r requirements.txt
+httpx==0.29.0
+pytest==9.1.1
+ruff==0.17.6
+# corpus refresh (ingest/fetch_corpus.py)
+beautifulsoup4==4.15.0
+markdownify==1.2.3

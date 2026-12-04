@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+backend/.env
+
+# Eval output and embedding cache (cached in CI with actions/cache)
+backend/eval/results/
+.cache/
+
+# Front end
+frontend/node_modules/
+frontend/.next/
+frontend/.env*.local
+frontend/next-env.d.ts
+frontend/*.tsbuildinfo
+
+.DS_Store
