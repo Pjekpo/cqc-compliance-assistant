@@ -4,6 +4,8 @@
 
 A retrieval-augmented (RAG) assistant that answers questions about **Care Quality Commission (CQC) regulations and guidance** for health and adult social care providers in England. Every answer cites the CQC pages it came from, every request is monitored, and a 46-question evaluation runs in GitHub Actions on every push.
 
+**Live demo:** [cqc-compliance-assistant.vercel.app](https://cqc-compliance-assistant.vercel.app) · [Monitoring dashboard](https://cqc-compliance-assistant.vercel.app/dashboard) · [API docs](https://cqc-assistant-api.onrender.com/docs)
+
 It's built for the CQC compliance space that my client [Coach4Improvement](https://coach4improvement.co.uk) works in: registered managers and compliance leads who need a quick, sourced answer to "what does Regulation 17 actually require?" without reading 118 pages of guidance.
 
 ## Contents
