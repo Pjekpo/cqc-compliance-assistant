@@ -1,0 +1,43 @@
+name: Set up production database
+
+# Run once from the Actions tab after creating the MongoDB Atlas cluster, and again after
+# refreshing data/corpus. Creates the collections and search indexes, embeds and loads the
+# CQC guidance, then runs a test search.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    env:
+      MONGODB_URI: ${{ secrets.MONGODB_URI }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      LLM_PROVIDER: openai
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check secrets
+        run: |
+          [ -n "$MONGODB_URI" ] || { echo "::error::Add the MONGODB_URI repository secret"; exit 1; }
+          [ -n "$OPENAI_API_KEY" ] || { echo "::error::Add the OPENAI_API_KEY repository secret"; exit 1; }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Restore embedding cache
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: embeddings-${{ hashFiles('data/corpus/**', 'backend/ingest/chunk.py') }}
+          restore-keys: embeddings-
+      - name: Create indexes and load the CQC corpus
+        run: python -m ingest.load
+      - name: Test search
+        run: python -m ingest.check | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,8 +1,9 @@
-"""Chunk the corpus, embed it and load it into Postgres/Supabase.
+"""Chunk the corpus, embed it and load it into MongoDB Atlas.
 
 Run (from backend/):  python -m ingest.load
-Only documents whose content changed are re-embedded. Embeddings are also cached
-on disk (.cache/embeddings-<model>.jsonl) so CI runs do not pay to embed twice.
+Creates the collections and search indexes if needed. Only documents whose content changed are
+re-embedded. Embeddings are also cached on disk (.cache/embeddings-<model>.jsonl) so CI runs do
+not pay to embed twice.
 """
 
 from __future__ import annotations
@@ -13,10 +14,11 @@ import json
 from pathlib import Path
 
 from app.config import get_settings
-from app.db import get_conn, to_vector_literal
+from app.db import get_db
 from app.providers import get_provider
 
 from .chunk import CHUNKER_VERSION, chunk_doc, parse_doc
+from .setup_db import ensure_indexes, wait_until_synced
 
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS = ROOT / "data" / "corpus"
@@ -39,6 +41,9 @@ def main() -> None:
 
     settings = get_settings()
     provider = get_provider(settings)
+    db = get_db()
+    ensure_indexes(db)
+
     CACHE_DIR.mkdir(exist_ok=True)
     cache_path = CACHE_DIR / f"embeddings-{provider.embedding_model}.jsonl"
     cache = load_cache(cache_path)
@@ -47,64 +52,72 @@ def main() -> None:
     docs = [parse_doc(p.read_text()) for p in sorted(CORPUS.glob("*.md"))]
     total_chunks = embedded = embed_tokens = changed = 0
 
-    with get_conn() as conn:
-        if args.rebuild:
-            conn.execute("delete from documents")
-        existing = dict(conn.execute("select url, content_hash from documents").fetchall())
-        urls = {d.url for d in docs}
-        stale = [u for u in existing if u not in urls]
-        if stale:
-            conn.execute("delete from documents where url = any(%s)", (stale,))
+    if args.rebuild:
+        db.documents.delete_many({})
+        db.chunks.delete_many({})
+    existing = {d["_id"]: d.get("version") for d in db.documents.find({}, {"version": 1})}
+    urls = {d.url for d in docs}
+    stale = [u for u in existing if u not in urls]
+    if stale:
+        db.chunks.delete_many({"url": {"$in": stale}})
+        db.documents.delete_many({"_id": {"$in": stale}})
 
-        for doc in docs:
-            chunks = chunk_doc(doc)
-            total_chunks += len(chunks)
-            # re-embed when the page, the chunker or the embedding model changes
-            version = hashlib.sha256(
-                f"{doc.content_hash}:{CHUNKER_VERSION}:{provider.embedding_model}".encode()
-            ).hexdigest()[:16]
-            if existing.get(doc.url) == version:
-                continue
-            changed += 1
-            missing = [c for c in chunks if c.content_hash not in cache]
-            if missing:
-                result = provider.embed([c.embedding_text() for c in missing])
-                embed_tokens += result.tokens
-                embedded += len(missing)
-                for c, vec in zip(missing, result.vectors):
-                    cache[c.content_hash] = vec
-                    new_cache_rows.append(json.dumps({"h": c.content_hash, "v": [round(x, 7) for x in vec]}))
-            with conn.transaction():
-                conn.execute("delete from documents where url = %s", (doc.url,))
-                doc_id = conn.execute(
-                    "insert into documents (url, title, last_updated, retrieved, content_hash) "
-                    "values (%s, %s, %s, %s, %s) returning id",
-                    (doc.url, doc.title, doc.last_updated, doc.retrieved, version),
-                ).fetchone()[0]
-                with conn.cursor() as cur:
-                    cur.executemany(
-                        "insert into chunks (document_id, chunk_index, heading, content, token_count, content_hash, embedding) "
-                        "values (%s, %s, %s, %s, %s, %s, %s)",
-                        [
-                            (
-                                doc_id,
-                                c.index,
-                                c.heading,
-                                c.content,
-                                c.token_count,
-                                c.content_hash,
-                                to_vector_literal(cache[c.content_hash]),
-                            )
-                            for c in chunks
-                        ],
-                    )
+    for doc in docs:
+        chunks = chunk_doc(doc)
+        total_chunks += len(chunks)
+        # re-embed when the page, the chunker or the embedding model changes
+        version = hashlib.sha256(
+            f"{doc.content_hash}:{CHUNKER_VERSION}:{provider.embedding_model}".encode()
+        ).hexdigest()[:16]
+        if existing.get(doc.url) == version:
+            continue
+        changed += 1
+        missing = [c for c in chunks if c.content_hash not in cache]
+        if missing:
+            result = provider.embed([c.embedding_text() for c in missing])
+            embed_tokens += result.tokens
+            embedded += len(missing)
+            for c, vec in zip(missing, result.vectors):
+                cache[c.content_hash] = vec
+                new_cache_rows.append(json.dumps({"h": c.content_hash, "v": [round(x, 7) for x in vec]}))
+
+        db.chunks.delete_many({"url": doc.url})
+        db.chunks.insert_many(
+            [
+                {
+                    "url": doc.url,
+                    "title": doc.title,
+                    "last_updated": doc.last_updated,
+                    "chunk_index": c.index,
+                    "heading": c.heading,
+                    "content": c.content,
+                    "token_count": c.token_count,
+                    "content_hash": c.content_hash,
+                    "embedding": cache[c.content_hash],
+                }
+                for c in chunks
+            ]
+        )
+        db.documents.replace_one(
+            {"_id": doc.url},
+            {
+                "title": doc.title,
+                "last_updated": doc.last_updated,
+                "retrieved": doc.retrieved,
+                "version": version,
+                "chunks": len(chunks),
+            },
+            upsert=True,
+        )
 
     if new_cache_rows and provider.name != "fake":  # fake vectors are free to recompute
         with cache_path.open("a") as f:
             f.write("\n".join(new_cache_rows) + "\n")
+
+    indexed = wait_until_synced(db)
     print(
-        f"{len(docs)} documents, {total_chunks} chunks. Updated {changed} documents, removed {len(stale)}. "
-        f"Embedded {embedded} new chunks ({embed_tokens} tokens) with {provider.embedding_model}."
+        f"{len(docs)} documents, {total_chunks} chunks ({indexed} searchable). Updated {changed} documents, "
+        f"removed {len(stale)}. Embedded {embedded} new chunks ({embed_tokens} tokens) with {provider.embedding_model}."
     )
 
 

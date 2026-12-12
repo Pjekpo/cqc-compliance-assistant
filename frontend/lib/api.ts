@@ -31,7 +31,7 @@ export type Answer = {
   refusal_reason: string | null;
   disclaimer: string;
   metrics: AnswerMetrics;
-  request_id: number | null;
+  request_id: string | null;
 };
 
 export type DailyRow = {

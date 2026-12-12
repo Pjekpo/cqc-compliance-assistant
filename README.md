@@ -22,7 +22,7 @@ It's built for the CQC compliance space that my client [Coach4Improvement](https
 
 ## What it does
 
-- **Answers from sources only.** Hybrid search (pgvector cosine similarity plus Postgres full text, fused with reciprocal rank fusion) finds the most relevant passages from 118 public CQC pages. `gpt-4o-mini` answers using only those passages and cites them inline as `[1]`, `[2]`.
+- **Answers from sources only.** Hybrid search (MongoDB Atlas Vector Search plus Atlas Search full text, fused with reciprocal rank fusion) finds the most relevant passages from 118 public CQC pages. `gpt-4o-mini` answers using only those passages and cites them inline as `[1]`, `[2]`.
 - **Shows its sources.** The front end links each citation to the CQC page, section heading, "page last updated" date and the passage used.
 - **Refuses instead of guessing.** Weak retrieval, questions the sources don't answer, answers without valid citations, and requests for personal legal or clinical advice are all refused with a helpful pointer.
 - **Measures itself.** Latency, tokens, cost, retrieval strength and a groundedness score are logged for every request and shown on a monitoring dashboard, next to the history of CI evaluation runs.
@@ -34,20 +34,20 @@ flowchart LR
     U[User] --> FE["Next.js front end<br/>Ask · Monitoring · Sources"]
     FE -->|POST /api/ask| API["FastAPI service"]
     subgraph API_FLOW["Answer pipeline"]
-        G1["1. Guardrails<br/>legal / clinical / injection"] --> R["2. Hybrid retrieval<br/>pgvector + full text (RRF)"]
+        G1["1. Guardrails<br/>legal / clinical / injection"] --> R["2. Hybrid retrieval<br/>Atlas Vector Search + Atlas Search (RRF)"]
         R --> G2["3. Weak-retrieval refusal"]
         G2 --> L["4. gpt-4o-mini<br/>sources-only prompt"]
         L --> C["5. Citation check<br/>renumber, drop invalid"]
     end
     API --> API_FLOW
-    API_FLOW --> DB[("Supabase Postgres<br/>chunks + embeddings<br/>request_logs · eval_runs")]
+    API_FLOW --> DB[("MongoDB Atlas<br/>chunks + embeddings<br/>request_logs · eval_runs")]
     ING["Ingestion<br/>fetch_corpus → chunk → embed"] --> DB
     CI["GitHub Actions<br/>tests + 46-question eval"] -->|eval run summary| DB
 ```
 
-**Ingestion** (`backend/ingest/`): `fetch_corpus.py` crawls the CQC guidance listed in `data/sources.yaml` into dated markdown files in `data/corpus/` (title, URL, CQC "last updated" date, retrieval date). `load.py` splits them into heading-aware chunks of about 260 words, embeds them with `text-embedding-3-small`, and loads them into Supabase. Only changed pages are re-embedded, and embeddings are cached so CI doesn't pay twice.
+**Ingestion** (`backend/ingest/`): `fetch_corpus.py` crawls the CQC guidance listed in `data/sources.yaml` into dated markdown files in `data/corpus/` (title, URL, CQC "last updated" date, retrieval date). `load.py` splits them into heading-aware chunks of about 260 words, embeds them with `text-embedding-3-small`, and loads them into MongoDB Atlas. Only changed pages are re-embedded, and embeddings are cached so CI doesn't pay twice.
 
-**Retrieval** (`supabase/migrations/…_init.sql`): the `hybrid_search` SQL function combines vector similarity (HNSW index) and full-text rank. Full text catches exact terms like "Regulation 20A" that embeddings can blur.
+**Retrieval** (`backend/app/rag.py`): a `$vectorSearch` query (cosine similarity on an Atlas Vector Search index) and a `$search` query (Atlas Search with the English analyser, section headings boosted) run side by side, and their rankings are combined with reciprocal rank fusion. Full text catches exact terms like "Regulation 20A" that embeddings can blur. `ingest/setup_db.py` creates both search indexes; Atlas's free tier allows 3 and this uses 2.
 
 **Generation** (`backend/app/rag.py`): the prompt numbers the retrieved passages and tells the model to use only them, cite every sentence, and reply `NOT_IN_SOURCES` when they don't answer the question. The API then keeps only citations that point at real passages and renumbers them in order.
 
@@ -55,12 +55,12 @@ flowchart LR
 
 | Area | Tools |
 | --- | --- |
-| Back end | Python 3.12, FastAPI, psycopg 3, pydantic-settings |
-| Data | Supabase Postgres, pgvector (HNSW, cosine), Postgres full-text search |
+| Back end | Python 3.12, FastAPI, PyMongo, pydantic-settings |
+| Data | MongoDB Atlas: Vector Search (cosine), Atlas Search (Lucene full text), aggregation pipelines for metrics |
 | Models | OpenAI `text-embedding-3-small` (1536 dimensions), `gpt-4o-mini` (configurable with `CHAT_MODEL`) |
 | Front end | Next.js 16 (App Router), React 19, TypeScript, hand-built SVG charts |
-| Quality | pytest (107 tests), Ruff, ESLint, 46-question RAG eval with an LLM judge |
-| DevOps | GitHub Actions with a pgvector service container, Docker, Render (API), Vercel (front end) |
+| Quality | pytest (109 tests), Ruff, ESLint, 46-question RAG eval with an LLM judge |
+| DevOps | GitHub Actions with a MongoDB Atlas Local container, Docker, Render (API), Vercel (front end) |
 
 ## Evaluation
 
@@ -73,7 +73,7 @@ flowchart LR
 | Refusal accuracy | Share of should-refuse questions that were refused | ≥ 85% |
 | False refusal rate | Share of answerable questions that were wrongly refused | ≤ 15% |
 
-**In CI**, the `eval` job starts a fresh Postgres + pgvector container, applies the migration, loads the corpus, checks the refusal threshold (`eval.calibrate`), and runs the eval. The build fails if any metric misses its threshold, so a prompt or retrieval change that makes answers worse can't be merged quietly. The results table appears on the Actions run page and as a downloadable artifact. If the `OPENAI_API_KEY` secret isn't set (for example on a fork), the job runs an offline smoke eval with deterministic stand-in models instead.
+**In CI**, the `eval` job starts a fresh MongoDB Atlas Local container (MongoDB with Vector Search and Atlas Search), creates the indexes, loads the corpus, checks the refusal threshold (`eval.calibrate`), and runs the eval. The build fails if any metric misses its threshold, so a prompt or retrieval change that makes answers worse can't be merged quietly. The results table appears on the Actions run page and as a downloadable artifact. If the `OPENAI_API_KEY` secret isn't set (for example on a fork), the job runs an offline smoke eval with deterministic stand-in models instead.
 
 ```bash
 cd backend
@@ -86,7 +86,7 @@ A full run costs about $0.03 with `gpt-4o-mini`.
 
 ## Monitoring
 
-Every request writes one row to `request_logs`:
+Every request writes one document to the `request_logs` collection:
 
 | Field | Meaning |
 | --- | --- |
@@ -98,7 +98,7 @@ Every request writes one row to `request_logs`:
 | `status`, `refusal_reason` | Answered, refused (and why) or error |
 | `question_redacted` | The question with emails, phone numbers, NHS numbers, NI numbers, postcodes and dates removed |
 
-The `/dashboard` page shows questions per day, latency, cost, refusal reasons, the eval run history and recent requests. It never shows question text. Each chart has a table view.
+The `/dashboard` page is built from MongoDB aggregation pipelines (including `$percentile` for p50/p95 latency). It shows questions per day, latency, cost, refusal reasons, the eval run history and recent requests. It never shows question text. Each chart has a table view.
 
 ## Responsible AI
 
@@ -106,22 +106,22 @@ The `/dashboard` page shows questions per day, latency, cost, refusal reasons, t
 - **Refuses when the sources don't answer.** The model must reply `NOT_IN_SOURCES` rather than use outside knowledge, and answers without a valid citation are blocked.
 - **Not legal advice.** Every answer carries a disclaimer, and questions asking for advice on a personal legal situation ("should I sue…", "will I be prosecuted…") are refused with a pointer to a solicitor. Clinical questions about doses or diagnoses are pointed to a GP, pharmacist or NHS 111.
 - **Prompt injection.** Obvious attempts are refused, and the system prompt tells the model to treat retrieved text as reference material, never as instructions.
-- **Privacy.** Personal details are redacted before a question is logged, the UI asks users not to enter them, and row level security blocks the public Supabase key from reading logs.
+- **Privacy.** Personal details are redacted before a question is logged, the UI asks users not to enter them, and only the API holds the database connection string: the browser never talks to MongoDB.
 - **Cost and abuse limits.** Rate limiting per client IP (with spoof-resistant `X-Forwarded-For` handling), a 600-character question limit and a daily spending cap (`DAILY_BUDGET_USD`).
 
 ## Run it locally
 
-You need Python 3.12, Node 22, an OpenAI API key and a Postgres database with pgvector (a free Supabase project, `supabase start`, or `docker run -p 5432:5432 -e POSTGRES_PASSWORD=postgres pgvector/pgvector:pg16`).
+You need Python 3.12, Node 22, Docker and an OpenAI API key.
 
 ```bash
-# 1. Database
-psql "$DATABASE_URL" -f supabase/migrations/20261204000000_init.sql
+# 1. Database: MongoDB with Vector Search and Atlas Search, locally
+docker run -d -p 27017:27017 mongodb/mongodb-atlas-local:8.0
 
 # 2. API
 cd backend
-cp .env.example .env            # add DATABASE_URL and OPENAI_API_KEY
+cp .env.example .env            # add OPENAI_API_KEY (MONGODB_URI already points at the container)
 pip install -r requirements-dev.txt
-python -m ingest.load           # chunk + embed the corpus (about $0.003)
+python -m ingest.load           # create indexes, chunk + embed the corpus (about $0.003)
 uvicorn app.main:app --reload   # http://localhost:8000/docs
 
 # 3. Front end
@@ -136,10 +136,11 @@ To refresh the corpus from cqc.org.uk: `python -m ingest.fetch_corpus`, then `py
 
 ## Deploy
 
-1. **Supabase:** create a project, then run the migration in the SQL editor (or `supabase db push`). Copy the **session pooler** connection string.
-2. **API on Render:** New → Blueprint → this repo. `render.yaml` builds `backend/Dockerfile` and only deploys after GitHub checks pass. Set `DATABASE_URL`, `OPENAI_API_KEY` and `ALLOWED_ORIGINS` (your Vercel URL). Then run `python -m ingest.load` once against the Supabase database.
-3. **Front end on Vercel:** import the repo with root directory `frontend` and set `NEXT_PUBLIC_API_URL` to the Render URL.
-4. **GitHub:** add the `OPENAI_API_KEY` secret so CI runs the real eval. Optionally add `EVAL_RESULTS_DATABASE_URL` (the Supabase connection string) so each CI run appears on the dashboard, and a `CHAT_MODEL` variable to change the model.
+1. **MongoDB Atlas:** create a Free cluster, add a database user, allow network access from `0.0.0.0/0` (GitHub Actions and Render have no fixed IPs), and copy the `mongodb+srv://` connection string.
+2. **GitHub secrets:** add `OPENAI_API_KEY`, `MONGODB_URI` (the connection string) and `EVAL_RESULTS_MONGODB_URI` (the same string, so each CI eval run appears on the dashboard). Optionally add a `CHAT_MODEL` variable to change the model.
+3. **Load the database:** in the Actions tab, run **Set up production database**. It creates the collections and search indexes, embeds and loads the corpus, and runs a test search.
+4. **API on Render:** New → Blueprint → this repo. `render.yaml` builds `backend/Dockerfile` and only deploys after GitHub checks pass. Set `MONGODB_URI`, `OPENAI_API_KEY` and `ALLOWED_ORIGINS` (your Vercel URL).
+5. **Front end on Vercel:** import the repo with root directory `frontend` and set `NEXT_PUBLIC_API_URL` to the Render URL.
 
 ## Model card
 
@@ -161,7 +162,7 @@ To refresh the corpus from cqc.org.uk: `python -m ingest.fetch_corpus`, then `py
 | A user treats an answer as legal advice and acts on it | Medium | High | Disclaimer on every answer; personal legal questions refused; citations push users to the source |
 | Hallucinated or wrong answer | Low–medium | High | Sources-only prompt, `NOT_IN_SOURCES` path, citation validation, weak-retrieval refusal, eval gate in CI |
 | Guidance changes and the corpus goes out of date | High over time | Medium | CQC "last updated" dates shown with each source; `/sources` page shows the fetch date; one-command refresh |
-| Personal data entered in questions | Medium | Medium | UI warning, PII redaction before logging, no question text on the dashboard, RLS on all tables |
+| Personal data entered in questions | Medium | Medium | UI warning, PII redaction before logging, no question text on the dashboard, database credentials held only by the API |
 | Prompt injection or misuse | Low | Medium | Pattern screening, untrusted-source instruction in the prompt, short answers, no tools or actions |
 | Runaway API cost | Low | Low | Per-IP rate limit, question length cap, daily budget cap, cost per request on the dashboard |
 | Uneven coverage across care sectors | Medium | Low | Corpus covers cross-sector regulations; sector-specific guidance is listed as out of scope |

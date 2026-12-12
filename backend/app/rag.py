@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import asdict, dataclass, field
 
 from . import guardrails, monitoring
 from .config import Settings, get_settings
-from .db import get_conn, to_vector_literal
+from .db import TEXT_INDEX, VECTOR_INDEX, get_db
 from .prompts import SYSTEM_PROMPT, build_user_prompt
 from .providers import Provider, get_provider, min_similarity_for
 
@@ -34,22 +35,100 @@ class AnswerResult:
     refusal_reason: str | None = None
     disclaimer: str = guardrails.DISCLAIMER
     metrics: dict = field(default_factory=dict)
-    request_id: int | None = None
+    request_id: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
+RESULT_FIELDS = {"_id": 1, "url": 1, "title": 1, "last_updated": 1, "heading": 1, "content": 1}
+
+
+def rrf_fuse(rankings: list[list], k: int = 50) -> list[tuple]:
+    """Reciprocal rank fusion: score = sum of 1 / (k + rank) across the ranked lists."""
+    scores: dict = {}
+    for ranking in rankings:
+        for rank, item_id in enumerate(ranking, start=1):
+            scores[item_id] = scores.get(item_id, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda kv: -kv[1])
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
+def hybrid_search(question: str, vector: list[float], k: int, candidates: int = 40) -> list[dict]:
+    """Atlas Vector Search (cosine) + Atlas Search full text, fused with reciprocal rank fusion.
+    Full text catches exact terms like "Regulation 20A" that embeddings can blur."""
+    db = get_db()
+    vector_hits = list(
+        db.chunks.aggregate(
+            [
+                {
+                    "$vectorSearch": {
+                        "index": VECTOR_INDEX,
+                        "path": "embedding",
+                        "queryVector": vector,
+                        "numCandidates": candidates * 5,
+                        "limit": candidates,
+                    }
+                },
+                {"$project": {**RESULT_FIELDS, "score": {"$meta": "vectorSearchScore"}}},
+            ]
+        )
+    )
+    text_hits = list(
+        db.chunks.aggregate(
+            [
+                {
+                    "$search": {
+                        "index": TEXT_INDEX,
+                        "compound": {
+                            "should": [
+                                {"text": {"query": question, "path": "heading", "score": {"boost": {"value": 2}}}},
+                                {"text": {"query": question, "path": "content"}},
+                            ]
+                        },
+                    }
+                },
+                {"$limit": candidates},
+                {"$project": RESULT_FIELDS},
+            ]
+        )
+    )
+    by_id = {h["_id"]: h for h in text_hits} | {h["_id"]: h for h in vector_hits}
+    fused = rrf_fuse([[h["_id"] for h in vector_hits], [h["_id"] for h in text_hits]])[:k]
+
+    # $vectorSearch reports cosine scores normalised as (1 + cosine) / 2; convert back to cosine.
+    similarity = {h["_id"]: 2 * h["score"] - 1 for h in vector_hits}
+    text_only = [i for i, _ in fused if i not in similarity]
+    if text_only:
+        for row in db.chunks.find({"_id": {"$in": text_only}}, {"embedding": 1}):
+            similarity[row["_id"]] = cosine(vector, row["embedding"])
+
+    results = []
+    for item_id, score in fused:
+        h = by_id[item_id]
+        results.append(
+            {
+                "chunk_id": str(item_id),
+                "url": h["url"],
+                "title": h["title"],
+                "last_updated": h.get("last_updated", ""),
+                "heading": h["heading"],
+                "content": h["content"],
+                "similarity": round(similarity[item_id], 6),
+                "rrf_score": score,
+            }
+        )
+    return results
+
+
 def retrieve(provider: Provider, question: str, k: int) -> tuple[list[dict], int]:
     emb = provider.embed([question])
-    with get_conn() as conn:
-        rows = conn.execute(
-            "select chunk_id, url, title, last_updated, heading, content, similarity, rrf_score "
-            "from hybrid_search(%s, %s, %s)",
-            (question, to_vector_literal(emb.vectors[0]), k),
-        ).fetchall()
-    keys = ["chunk_id", "url", "title", "last_updated", "heading", "content", "similarity", "rrf_score"]
-    return [dict(zip(keys, r)) for r in rows], emb.tokens
+    return hybrid_search(question, emb.vectors[0], k), emb.tokens
 
 
 def split_sentences(text: str) -> list[str]:

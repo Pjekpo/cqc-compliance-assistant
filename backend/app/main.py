@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from . import monitoring, rag
 from .config import get_settings
-from .db import get_conn
+from .db import get_db
 from .providers import get_provider
 
 logging.basicConfig(level=logging.INFO)
@@ -93,16 +93,20 @@ def get_metrics(days: int = Query(14, ge=1, le=90), source: str = Query("web", p
 
 @app.get("/api/sources")
 def sources():
-    with get_conn() as conn:
-        rows = conn.execute(
-            "select d.title, d.url, d.last_updated, d.retrieved::text, count(c.id) "
-            "from documents d left join chunks c on c.document_id = d.id group by d.id order by d.title"
-        ).fetchall()
-    return [dict(zip(["title", "url", "last_updated", "retrieved", "chunks"], r)) for r in rows]
+    docs = get_db().documents.find({}, {"title": 1, "last_updated": 1, "retrieved": 1, "chunks": 1}).sort("title", 1)
+    return [
+        {
+            "title": d["title"],
+            "url": d["_id"],
+            "last_updated": d.get("last_updated", ""),
+            "retrieved": d.get("retrieved", ""),
+            "chunks": d.get("chunks", 0),
+        }
+        for d in docs
+    ]
 
 
 @app.get("/api/health")
 def health():
-    with get_conn() as conn:
-        chunks = conn.execute("select count(*) from chunks").fetchone()[0]
+    chunks = get_db().chunks.estimated_document_count()
     return {"status": "ok", "chunks": chunks, "provider": settings.llm_provider, "chat_model": settings.chat_model}

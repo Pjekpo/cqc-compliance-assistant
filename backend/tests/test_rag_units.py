@@ -104,3 +104,22 @@ def test_openai_provider_retries_without_temperature():
     assert res.text == "Answer [1]" and res.prompt_tokens == 120 and res.completion_tokens == 8
     assert "temperature" in fake.calls[0] and "temperature" not in fake.calls[1]
     assert fake.calls[1]["max_completion_tokens"] == 100
+
+
+def test_rrf_fuse_rewards_agreement_between_rankings():
+    from app.rag import rrf_fuse
+
+    fused = rrf_fuse([["a", "b", "c"], ["c", "a", "d"]], k=50)
+    order = [item for item, _ in fused]
+    assert order[0] == "a"  # ranked 1st and 2nd
+    assert order[1] == "c"  # ranked 3rd and 1st
+    assert set(order) == {"a", "b", "c", "d"}
+    assert abs(dict(fused)["a"] - (1 / 51 + 1 / 52)) < 1e-12
+
+
+def test_cosine():
+    from app.rag import cosine
+
+    assert abs(cosine([1, 0], [1, 0]) - 1) < 1e-9
+    assert abs(cosine([1, 0], [0, 1])) < 1e-9
+    assert cosine([0, 0], [1, 0]) == 0.0

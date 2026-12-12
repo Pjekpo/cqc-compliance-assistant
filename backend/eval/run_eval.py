@@ -9,7 +9,7 @@ Scores:
   refusal_accuracy   refuse items that were refused
   false_refusal_rate answer items that were wrongly refused
 Writes eval/results/latest.{json,md}, adds a summary to the GitHub Actions job page, and records the
-run in eval_runs (plus EVAL_RESULTS_DATABASE_URL, e.g. production Supabase, if set).
+run in eval_runs (plus EVAL_RESULTS_MONGODB_URI, e.g. the production Atlas cluster, if set).
 """
 
 from __future__ import annotations
@@ -24,12 +24,13 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import psycopg
 import yaml
+from bson import ObjectId
+from pymongo import MongoClient
 
 from app import monitoring
 from app.config import get_settings
-from app.db import get_conn
+from app.db import get_db
 from app.providers import get_provider
 from app.rag import answer_question
 
@@ -142,39 +143,48 @@ def summarise(rows: list[dict], provider, settings, thresholds: dict, method: st
     return s
 
 
-def record_run(summary: dict, rows: list[dict], db_url: str | None = None) -> int | None:
-    sql = """insert into eval_runs (git_sha, git_ref, provider, chat_model, embedding_model, n_questions,
-             correctness, citation_accuracy, refusal_accuracy, false_refusal_rate, avg_latency_ms,
-             total_cost_usd, passed, report) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id"""
-    params = (
-        summary["git_sha"],
-        summary["git_ref"],
-        summary["provider"],
-        summary["chat_model"],
-        summary["embedding_model"],
-        summary["n_questions"],
-        summary["correctness"],
-        summary["citation_accuracy"],
-        summary["refusal_accuracy"],
-        summary["false_refusal_rate"],
-        summary["avg_latency_ms"],
-        summary["total_cost_usd"],
-        summary["passed"],
-        json.dumps({"summary": summary, "results": rows}),
-    )
-    if db_url:
-        with psycopg.connect(db_url, autocommit=True, prepare_threshold=None) as conn:
-            return conn.execute(sql, params).fetchone()[0]
-    with get_conn() as conn:
-        run_id = conn.execute(sql, params).fetchone()[0]
-        method = summary["correctness_method"]
-        for r in rows:
-            if r.get("request_id"):
-                conn.execute(
-                    "update request_logs set eval_run_id = %s, eval_score = %s, eval_method = %s where id = %s",
-                    (run_id, r["eval_score"], method if r["expect"] == "answer" else "refusal_check", r["request_id"]),
-                )
-        return run_id
+def record_run(summary: dict, rows: list[dict], mongodb_uri: str | None = None) -> str:
+    doc = {
+        "created_at": monitoring.now(),
+        **{
+            k: summary[k]
+            for k in (
+                "git_sha",
+                "git_ref",
+                "provider",
+                "chat_model",
+                "embedding_model",
+                "n_questions",
+                "correctness",
+                "citation_accuracy",
+                "refusal_accuracy",
+                "false_refusal_rate",
+                "avg_latency_ms",
+                "total_cost_usd",
+                "passed",
+            )
+        },
+        "report": {"summary": summary, "results": rows},
+    }
+    if mongodb_uri:  # e.g. the production Atlas cluster, so CI runs show on the dashboard
+        with MongoClient(mongodb_uri, appname="cqc-assistant-eval", serverSelectionTimeoutMS=8000) as client:
+            return str(client[get_settings().mongodb_db].eval_runs.insert_one(doc).inserted_id)
+    db = get_db()
+    run_id = db.eval_runs.insert_one(doc).inserted_id
+    method = summary["correctness_method"]
+    for r in rows:
+        if r.get("request_id"):
+            db.request_logs.update_one(
+                {"_id": ObjectId(r["request_id"])},
+                {
+                    "$set": {
+                        "eval_run_id": run_id,
+                        "eval_score": r["eval_score"],
+                        "eval_method": method if r["expect"] == "answer" else "refusal_check",
+                    }
+                },
+            )
+    return str(run_id)
 
 
 def markdown(summary: dict, rows: list[dict]) -> str:
@@ -239,11 +249,11 @@ def main() -> int:
 
     if not args.no_record:
         summary["run_id"] = record_run(summary, rows)
-        external = os.getenv("EVAL_RESULTS_DATABASE_URL")
+        external = os.getenv("EVAL_RESULTS_MONGODB_URI")
         if external:
             try:
                 record_run(summary, rows, external)
-                print("Recorded eval run in EVAL_RESULTS_DATABASE_URL.")
+                print("Recorded eval run in EVAL_RESULTS_MONGODB_URI.")
             except Exception as e:  # noqa: BLE001
                 print(f"::warning::Could not record eval run externally: {e}")
 

@@ -1,30 +1,32 @@
-"""API tests against a real Postgres + pgvector database loaded with the fake provider.
+"""API tests against a real MongoDB Atlas Local container loaded with the fake provider.
 
-Needs DATABASE_URL pointing at a migrated database where `LLM_PROVIDER=fake python -m ingest.load`
-has run (CI does this). Skipped otherwise.
+Needs MONGODB_URI pointing at a database where `LLM_PROVIDER=fake python -m ingest.load` has run
+(CI does this). Skipped otherwise.
 """
 
 import os
 
-import psycopg
 import pytest
+from bson import ObjectId
+from pymongo import MongoClient
 
 os.environ.setdefault("LLM_PROVIDER", "fake")
 os.environ.setdefault("RATE_LIMIT_PER_MINUTE", "1000")
+DB_NAME = os.getenv("MONGODB_DB", "cqc_assistant")
 
 
 def _db_ready() -> bool:
-    url = os.getenv("DATABASE_URL")
-    if not url:
+    uri = os.getenv("MONGODB_URI")
+    if not uri:
         return False
     try:
-        with psycopg.connect(url, connect_timeout=3) as conn:
-            return conn.execute("select count(*) from chunks").fetchone()[0] > 0
+        with MongoClient(uri, serverSelectionTimeoutMS=3000) as client:
+            return client[DB_NAME].chunks.estimated_document_count() > 0
     except Exception:  # noqa: BLE001
         return False
 
 
-pytestmark = pytest.mark.skipif(not _db_ready(), reason="needs DATABASE_URL with a loaded corpus")
+pytestmark = pytest.mark.skipif(not _db_ready(), reason="needs MONGODB_URI with a loaded corpus")
 
 
 @pytest.fixture(scope="module")
@@ -79,10 +81,8 @@ def test_ask_refuses_legal_advice_without_model_call(client):
 
 def test_logged_question_is_redacted(client):
     body = client.post("/api/ask", json={"question": "My email is a.person@example.com. What is Regulation 17?"}).json()
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        stored = conn.execute(
-            "select question_redacted from request_logs where id = %s", (body["request_id"],)
-        ).fetchone()[0]
+    with MongoClient(os.environ["MONGODB_URI"]) as client:
+        stored = client[DB_NAME].request_logs.find_one({"_id": ObjectId(body["request_id"])})["question_redacted"]
     assert "a.person@example.com" not in stored and "[EMAIL]" in stored
 
 

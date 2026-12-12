@@ -10,7 +10,7 @@ services:
     healthCheckPath: /api/health
     autoDeployTrigger: checksPass
     envVars:
-      - key: DATABASE_URL # Supabase session pooler connection string
+      - key: MONGODB_URI # MongoDB Atlas connection string (Connect > Drivers)
         sync: false
       - key: OPENAI_API_KEY
         sync: false

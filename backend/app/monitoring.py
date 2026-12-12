@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import time
-from decimal import Decimal
 
-from .db import get_conn
+from .db import get_db
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ def cost_usd(
     return round((prompt_tokens * cin + completion_tokens * cout + embedding_tokens * ein) / 1_000_000, 6)
 
 
-LOG_COLUMNS = (
+LOG_FIELDS = (
     "source",
     "eval_run_id",
     "question_redacted",
@@ -58,13 +58,16 @@ LOG_COLUMNS = (
 )
 
 
-def log_request(record: dict) -> int | None:
-    """Insert one request log row. Never raises: monitoring must not break answering."""
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def log_request(record: dict) -> str | None:
+    """Insert one request_logs document. Never raises: monitoring must not break answering."""
     try:
-        cols = [c for c in LOG_COLUMNS if c in record]
-        sql = f"insert into request_logs ({', '.join(cols)}) values ({', '.join(['%s'] * len(cols))}) returning id"
-        with get_conn() as conn:
-            return conn.execute(sql, [record[c] for c in cols]).fetchone()[0]
+        doc = {k: record[k] for k in LOG_FIELDS if k in record}
+        doc["created_at"] = now()
+        return str(get_db().request_logs.insert_one(doc).inserted_id)
     except Exception:  # noqa: BLE001
         log.exception("request log failed")
         return None
@@ -77,138 +80,154 @@ def spend_today_usd() -> float:
     """Today's live spend (eval runs excluded), cached for 30 seconds."""
     if time.time() - _spend_cache["at"] < 30:
         return _spend_cache["value"]
-    with get_conn() as conn:
-        value = conn.execute(
-            "select coalesce(sum(cost_usd), 0) from request_logs "
-            "where source <> 'eval' and created_at >= date_trunc('day', now())"
-        ).fetchone()[0]
-    _spend_cache.update(at=time.time(), value=float(value))
-    return float(value)
+    start = now().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = list(
+        get_db().request_logs.aggregate(
+            [
+                {"$match": {"source": {"$ne": "eval"}, "created_at": {"$gte": start}}},
+                {"$group": {"_id": None, "total": {"$sum": "$cost_usd"}}},
+            ]
+        )
+    )
+    value = float(rows[0]["total"]) if rows else 0.0
+    _spend_cache.update(at=time.time(), value=value)
+    return value
 
 
-def _num(v):
-    if isinstance(v, Decimal):
-        return float(v)
-    return v
+def _iso(value) -> str:
+    return value.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if value else ""
+
+
+def _r(value, digits: int = 4):
+    return round(value, digits) if isinstance(value, float) else value
+
+
+TOKENS = {
+    "$add": [
+        {"$ifNull": ["$prompt_tokens", 0]},
+        {"$ifNull": ["$completion_tokens", 0]},
+        {"$ifNull": ["$embedding_tokens", 0]},
+    ]
+}
+ANSWERED_SCORE = {"$cond": [{"$eq": ["$status", "answered"]}, "$eval_score", None]}
 
 
 def metrics(days: int = 14, source: str = "web") -> dict:
     days = max(1, min(days, 90))
-    with get_conn() as conn:
-        cur = conn.cursor()
-        summary_row = cur.execute(
-            """
-            select count(*),
-                   count(*) filter (where status = 'answered'),
-                   count(*) filter (where status = 'refused'),
-                   count(*) filter (where status = 'error'),
-                   percentile_cont(0.5) within group (order by latency_ms),
-                   percentile_cont(0.95) within group (order by latency_ms),
-                   avg(prompt_tokens + completion_tokens + embedding_tokens),
-                   coalesce(sum(cost_usd), 0),
-                   avg(top_similarity),
-                   avg(retrieval_hits),
-                   avg(eval_score) filter (where status = 'answered')
-            from request_logs
-            where source = %s and created_at >= now() - make_interval(days => %s)
-            """,
-            (source, days),
-        ).fetchone()
-        keys = [
-            "requests",
-            "answered",
-            "refused",
-            "errors",
-            "p50_latency_ms",
-            "p95_latency_ms",
-            "avg_tokens",
-            "total_cost_usd",
-            "avg_top_similarity",
-            "avg_retrieval_hits",
-            "avg_eval_score",
-        ]
-        summary = {k: _num(v) for k, v in zip(keys, summary_row)}
+    db = get_db()
+    match = {"$match": {"source": source, "created_at": {"$gte": now() - dt.timedelta(days=days)}}}
 
-        daily = [
-            dict(zip(["day", "requests", "avg_latency_ms", "cost_usd", "avg_eval_score", "refused"], map(_num, r)))
-            for r in cur.execute(
-                """
-                select to_char(date_trunc('day', created_at), 'YYYY-MM-DD'), count(*),
-                       round(avg(latency_ms)), coalesce(sum(cost_usd), 0),
-                       avg(eval_score) filter (where status = 'answered'),
-                       count(*) filter (where status = 'refused')
-                from request_logs
-                where source = %s and created_at >= now() - make_interval(days => %s)
-                group by 1 order by 1
-                """,
-                (source, days),
-            ).fetchall()
-        ]
-        refusals = dict(
-            cur.execute(
-                """
-                select coalesce(refusal_reason, 'unknown'), count(*) from request_logs
-                where source = %s and status = 'refused' and created_at >= now() - make_interval(days => %s)
-                group by 1 order by 2 desc
-                """,
-                (source, days),
-            ).fetchall()
+    summary_rows = list(
+        db.request_logs.aggregate(
+            [
+                match,
+                {
+                    "$group": {
+                        "_id": None,
+                        "requests": {"$sum": 1},
+                        "answered": {"$sum": {"$cond": [{"$eq": ["$status", "answered"]}, 1, 0]}},
+                        "refused": {"$sum": {"$cond": [{"$eq": ["$status", "refused"]}, 1, 0]}},
+                        "errors": {"$sum": {"$cond": [{"$eq": ["$status", "error"]}, 1, 0]}},
+                        "latency": {"$percentile": {"input": "$latency_ms", "p": [0.5, 0.95], "method": "approximate"}},
+                        "avg_tokens": {"$avg": TOKENS},
+                        "total_cost_usd": {"$sum": "$cost_usd"},
+                        "avg_top_similarity": {"$avg": "$top_similarity"},
+                        "avg_retrieval_hits": {"$avg": "$retrieval_hits"},
+                        "avg_eval_score": {"$avg": ANSWERED_SCORE},
+                    }
+                },
+            ]
         )
-        eval_runs = [
-            dict(
-                zip(
-                    [
-                        "id",
-                        "created_at",
-                        "git_sha",
-                        "chat_model",
-                        "provider",
-                        "n_questions",
-                        "correctness",
-                        "citation_accuracy",
-                        "refusal_accuracy",
-                        "false_refusal_rate",
-                        "passed",
-                    ],
-                    map(_num, r),
-                )
-            )
-            for r in cur.execute(
-                """
-                select id, to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), left(git_sha, 7), chat_model, provider,
-                       n_questions, correctness, citation_accuracy, refusal_accuracy, false_refusal_rate, passed
-                from eval_runs order by created_at desc limit 20
-                """
-            ).fetchall()
-        ]
-        recent = [
-            dict(
-                zip(
-                    [
-                        "created_at",
-                        "status",
-                        "refusal_reason",
-                        "latency_ms",
-                        "tokens",
-                        "cost_usd",
-                        "top_similarity",
-                        "retrieval_hits",
-                        "citations",
-                        "eval_score",
-                    ],
-                    map(_num, r),
-                )
-            )
-            for r in cur.execute(
-                """
-                select to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), status, refusal_reason, latency_ms,
-                       prompt_tokens + completion_tokens + embedding_tokens, cost_usd,
-                       top_similarity, retrieval_hits, citations, eval_score
-                from request_logs where source = %s order by created_at desc limit 25
-                """,
-                (source,),
-            ).fetchall()
-        ]
+    )
+    s = summary_rows[0] if summary_rows else {}
+    latency = s.get("latency") or [None, None]
+    summary = {
+        "requests": s.get("requests", 0),
+        "answered": s.get("answered", 0),
+        "refused": s.get("refused", 0),
+        "errors": s.get("errors", 0),
+        "p50_latency_ms": latency[0],
+        "p95_latency_ms": latency[1],
+        "avg_tokens": _r(s.get("avg_tokens"), 1),
+        "total_cost_usd": round(s.get("total_cost_usd", 0.0), 6),
+        "avg_top_similarity": _r(s.get("avg_top_similarity")),
+        "avg_retrieval_hits": _r(s.get("avg_retrieval_hits"), 2),
+        "avg_eval_score": _r(s.get("avg_eval_score")),
+    }
+
+    daily = [
+        {
+            "day": r["_id"],
+            "requests": r["requests"],
+            "avg_latency_ms": round(r["avg_latency_ms"]) if r["avg_latency_ms"] is not None else None,
+            "cost_usd": round(r["cost_usd"], 6),
+            "avg_eval_score": _r(r["avg_eval_score"]),
+            "refused": r["refused"],
+        }
+        for r in db.request_logs.aggregate(
+            [
+                match,
+                {
+                    "$group": {
+                        "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}},
+                        "requests": {"$sum": 1},
+                        "avg_latency_ms": {"$avg": "$latency_ms"},
+                        "cost_usd": {"$sum": "$cost_usd"},
+                        "avg_eval_score": {"$avg": ANSWERED_SCORE},
+                        "refused": {"$sum": {"$cond": [{"$eq": ["$status", "refused"]}, 1, 0]}},
+                    }
+                },
+                {"$sort": {"_id": 1}},
+            ]
+        )
+    ]
+
+    refusals = {
+        (r["_id"] or "unknown"): r["count"]
+        for r in db.request_logs.aggregate(
+            [
+                match,
+                {"$match": {"status": "refused"}},
+                {"$group": {"_id": "$refusal_reason", "count": {"$sum": 1}}},
+                {"$sort": {"count": -1}},
+            ]
+        )
+    }
+
+    eval_runs = [
+        {
+            "id": str(r["_id"]),
+            "created_at": _iso(r["created_at"]),
+            "git_sha": (r.get("git_sha") or "")[:7] or None,
+            "chat_model": r["chat_model"],
+            "provider": r["provider"],
+            "n_questions": r["n_questions"],
+            "correctness": r["correctness"],
+            "citation_accuracy": r["citation_accuracy"],
+            "refusal_accuracy": r["refusal_accuracy"],
+            "false_refusal_rate": r["false_refusal_rate"],
+            "passed": r["passed"],
+        }
+        for r in db.eval_runs.find({}, {"report": 0}).sort("created_at", -1).limit(20)
+    ]
+
+    recent = [
+        {
+            "created_at": _iso(r["created_at"]),
+            "status": r.get("status"),
+            "refusal_reason": r.get("refusal_reason"),
+            "latency_ms": r.get("latency_ms"),
+            "tokens": (r.get("prompt_tokens") or 0)
+            + (r.get("completion_tokens") or 0)
+            + (r.get("embedding_tokens") or 0),
+            "cost_usd": r.get("cost_usd"),
+            "top_similarity": r.get("top_similarity"),
+            "retrieval_hits": r.get("retrieval_hits"),
+            "citations": r.get("citations"),
+            "eval_score": r.get("eval_score"),
+        }
+        for r in db.request_logs.find({"source": source}, {"question_redacted": 0}).sort("created_at", -1).limit(25)
+    ]
     return {
         "days": days,
         "source": source,

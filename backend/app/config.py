@@ -8,8 +8,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    # Database: Supabase connection string (Project Settings > Database > Session pooler)
-    database_url: str = "postgresql://postgres:postgres@localhost:54322/postgres"
+    # Database: MongoDB Atlas connection string (Connect > Drivers). The default is the
+    # Atlas Local Docker container used for development, tests and CI.
+    mongodb_uri: str = "mongodb://localhost:27017/?directConnection=true"
+    mongodb_db: str = "cqc_assistant"
 
     # Models. LLM_PROVIDER=fake runs everything offline (tests, CI without a key).
     llm_provider: str = "openai"
